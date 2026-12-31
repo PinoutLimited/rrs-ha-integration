@@ -224,9 +224,11 @@ async def test_hourly_the_same_problems_go_out_again_only_once_a_day(
         issues = [open_report(pinata, cid).issue for cid in chain.report_cids()]
         return [i for i in issues if i and i["type"] == "entities_health_problems"]
 
-    for _ in range(3):
-        await hour("The same failure")
+    for n in range(3):
+        # go2rtc puts the time into its messages: not news either (HT00012).
+        await hour("The same failure", f"0{n}:04:15.080 WRN producer.go:177 > error=EOF")
     assert len(log_reports(chain, pinata)) == 1
+    assert log_reports(chain, pinata)[0]["details"]["unique_events"] == 2
     assert len(entity_reports()) == 1
 
     # Something new goes out at once.

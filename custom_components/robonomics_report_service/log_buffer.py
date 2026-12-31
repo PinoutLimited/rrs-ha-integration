@@ -19,15 +19,29 @@ returns.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 WRITE_INTERVAL_SECONDS = 60
 REPEAT_WINDOW_SECONDS = 600
 
+# What differs between two occurrences of one message: a time of day (go2rtc puts
+# it into every line), the address of an object ("<... object at 0x7f...>") and
+# the id of a websocket connection ("[1234567890123] Error handling message").
+# Nothing that may name a device: IP, MAC and Zigbee (4 or 16 digits) addresses stay.
+_VOLATILE = re.compile(
+    r"(?<![\w:.-])(?:\d{4}-\d\d-\d\d[T ])?\d\d:\d\d:\d\d(?:[.,]\d+)?(?:Z|[+-]\d\d:?\d\d)?(?![\w:])"
+    r"|(?<= at )0x[0-9a-f]{6,12}\b"
+    r"|(?<=\[)\d{10,}(?=\])"
+)
+
 
 def message_key(payload: dict[str, Any]) -> str:
-    return f"{payload.get('level')}|{payload.get('name')}|{payload.get('message')}"
+    """The same for every occurrence of one message."""
+
+    message = _VOLATILE.sub("*", str(payload.get("message")))
+    return f"{payload.get('level')}|{payload.get('name')}|{message}"
 
 
 @dataclass
