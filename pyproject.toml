@@ -7,10 +7,10 @@ version = "0.0.0"
 description = "Dev tooling for the Robonomics Report Service integration"
 requires-python = ">=3.13"
 dependencies = [
-    "robonomics-interface==3.0.0",
+    "robonomics-interface==3.1.0",
     # The integration imports it at runtime (manifest.json); without it the
     # package cannot be imported in tests and unrelated modules fail too.
-    "pinatapy-vourhey==0.1.9",
+    "pinatapy-vourhey==0.2.0",
     "aiohttp>=3.10",
 ]
 
