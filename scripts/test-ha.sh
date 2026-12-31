@@ -10,8 +10,13 @@
 set -euo pipefail
 
 PHCC="${PHCC:-0.13.366}"
+# The plugin patches habluetooth but does not pin it, and newer releases no longer
+# have what it patches: every test then fails in setup. This is the version from
+# homeassistant/package_constraints.txt of the same release; bump it with PHCC.
+HABLUETOOTH="${HABLUETOOTH:-6.25.1}"
 
 cd "$(dirname "$0")/.."
 exec uv run --python 3.14 --extra dev \
   --with "pytest-homeassistant-custom-component==$PHCC" \
+  --with "habluetooth==$HABLUETOOTH" \
   pytest -p pytest_homeassistant_custom_component.plugins -p pytest_freezer "$@"
