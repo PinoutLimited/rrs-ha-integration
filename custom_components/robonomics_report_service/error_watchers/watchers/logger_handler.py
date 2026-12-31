@@ -18,7 +18,7 @@ from ...const import (
     LOGS_PATH,
     REPORT_FILE_MAX_BYTES,
 )
-from ...log_buffer import WRITE_INTERVAL_SECONDS, LogBuffer
+from ...log_buffer import WRITE_INTERVAL_SECONDS, LogBuffer, message_key
 from ...repeats import Repeats
 from .error_watcher import ErrorWatcher
 
@@ -133,9 +133,8 @@ class LoggerHandler(ErrorWatcher):
 
         # Create unique signature of log for deduplication
         # based on name, level and message
-        signature_src = f"{name or ''}|{level or ''}|{message or ''}"
         signature = hashlib.sha256(
-            signature_src.encode("utf-8", "ignore")
+            message_key(log).encode("utf-8", "ignore")
         ).hexdigest()[:16]
 
         event_ts = log.get("timestamp")

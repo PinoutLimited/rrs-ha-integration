@@ -2,7 +2,8 @@
 
 import json
 
-from log_buffer import REPEAT_WINDOW_SECONDS, LogBuffer
+import pytest
+from log_buffer import REPEAT_WINDOW_SECONDS, LogBuffer, message_key
 
 
 def record(ts: str, message: str = "Can't connect to 192.168.13.83", level="ERROR"):
@@ -62,3 +63,33 @@ def test_a_single_occurrence_leaves_no_folded_line():
     buffer.drain(now=1)
 
     assert buffer.drain(now=REPEAT_WINDOW_SECONDS + 1) == []
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        (  # go2rtc: 177 of these were 177 "unique issues" (HT00012)
+            "21:04:15.080 WRN producer.go:177 > error=EOF url=rtsp://10.0.0.4:554/stream1",
+            "23:12:56.336 WRN producer.go:177 > error=EOF url=rtsp://10.0.0.4:554/stream1",
+        ),
+        ("(<AlexaLogin object at 0x7f12ab34cd0>,)", "(<AlexaLogin object at 0x7f12aa>,)"),
+        ("[1234567890123] Error handling message", "[1234567890456] Error handling message"),
+        ("late since 2026-12-30T21:04:15+00:00", "late since 2026-12-31T09:00:01.5Z"),
+    ],
+)
+def test_a_time_or_an_object_address_does_not_make_a_new_message(first, second):
+    assert message_key(record("a", first)) == message_key(record("b", second))
+
+
+@pytest.mark.parametrize(
+    "first, second",
+    [
+        ("Cannot connect to 10.0.0.15:80", "Cannot connect to 10.0.0.16:80"),
+        ("No reply from 00:12:34:56:78:90", "No reply from 00:12:34:56:78:91"),
+        ("No reply from 0x00124b0022ad1234", "No reply from 0x00124b0022ad1235"),
+        ("No reply from the device at 0x1a2b", "No reply from the device at 0x1a2c"),
+        ("Update took 12 s", "Update took 13 s"),
+    ],
+)
+def test_what_may_name_another_device_keeps_messages_apart(first, second):
+    assert message_key(record("a", first)) != message_key(record("b", second))
