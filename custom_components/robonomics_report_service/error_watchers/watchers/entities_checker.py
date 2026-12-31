@@ -15,9 +15,12 @@ from homeassistant.helpers.device_registry import (
 from homeassistant.helpers.entity_registry import (
     async_get as async_get_entity_registry,
 )
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
+from homeassistant.helpers.start import async_at_started
 
-from ...const import CHECK_ENTITIES_TIMEOUT
+from ... import entity_health
+from ...const import FIRST_ENTITIES_CHECK_DELAY
+from ...repeats import Repeats
 from .error_watcher import ErrorWatcher
 
 _LOGGER = logging.getLogger(__name__)
@@ -26,55 +29,73 @@ _LOGGER = logging.getLogger(__name__)
 class EntitiesStatusChecker(ErrorWatcher):
     """Periodic health-check for all entities (unavailable / not updated)"""
 
-    def __init__(self, hass: HomeAssistant) -> None:
+    def __init__(self, hass: HomeAssistant, interval_minutes: int) -> None:
         super().__init__(hass)
+        self._interval = interval_minutes
+        # Sent when the findings change, else once a day (repeats.py).
+        self._repeats = Repeats(interval_minutes)
 
         self.entity_registry = async_get_entity_registry(hass)
         self.devices_registry = async_get_devices_registry(hass)
 
         self._check_entities_timer_listener = None
+        self._at_started_listener = None
+        self._first_check_listener = None
 
         self._period_start = dt_util.utcnow()
-        self._first_run = True
 
         # Locker to prevent parallel checking
         self._lock = asyncio.Lock()
 
     @callback
     def setup(self) -> None:
-        _LOGGER.debug("EntitiesStatusChecker start initializing")
+        _LOGGER.debug("EntitiesStatusChecker initialized, reports every %d min", self._interval)
 
         # Create timer to check entities and then call send_report service
         self._check_entities_timer_listener = async_track_time_interval(
             self.hass,
             self._check_entities,
-            timedelta(minutes=CHECK_ENTITIES_TIMEOUT),
+            timedelta(minutes=self._interval),
         )
-        # Start checking immediately
-        self.hass.async_create_task(self._check_entities())
+        # The first check waits for Home Assistant to finish starting and then
+        # a little longer: entities are set up and leave "unavailable" only
+        # then, and a snapshot taken earlier reports half the house.
+        self._at_started_listener = async_at_started(self.hass, self._schedule_first_check)
+
+    @callback
+    def _schedule_first_check(self, _hass: HomeAssistant) -> None:
+        self._first_check_listener = async_call_later(
+            self.hass, FIRST_ENTITIES_CHECK_DELAY, self._first_check
+        )
+
+    async def _first_check(self, _now=None) -> None:
+        self._first_check_listener = None
+        await self._check_entities()
 
     @callback
     def remove(self) -> None:
         if self._check_entities_timer_listener is not None:
             self._check_entities_timer_listener()
             self._check_entities_timer_listener = None
+        for listener in (self._at_started_listener, self._first_check_listener):
+            if listener is not None:
+                listener()
+        self._at_started_listener = None
+        self._first_check_listener = None
 
         _LOGGER.debug("EntitiesStatusChecker removed")
 
     async def _check_entities(self, _=None) -> None:
 
         async with self._lock:
-            # Delay to wait for the entities for the first run
-            if self._first_run:
-                await asyncio.sleep(15)
-                self._first_run = False
-
             period_end = dt_util.utcnow()
             period_start = self._period_start
 
             all_entity_ids = self._get_all_entity_ids()
 
             unavailable_ids: list[str] = []
+            unavailable_by_entry: dict[str, int] = {}
+            device_states: dict[str, entity_health.DeviceStates] = {}
 
             for entity_id in all_entity_ids:
                 entity_entry = self.entity_registry.async_get(entity_id)
@@ -85,18 +106,52 @@ class EntitiesStatusChecker(ErrorWatcher):
                     continue
 
                 entity_state = self.hass.states.get(entity_id)
-
-                # Entity is unavaliable if explicit STATE_UNAVAILABLE
-                if (
-                    entity_state is not None
-                    and entity_state.state == STATE_UNAVAILABLE
-                ):
-                    unavailable_ids.append(entity_id)
+                if entity_state is None:
                     continue
 
+                # A device's entities, to find devices that never delivered data
+                if entity_entry is not None and entity_entry.device_id is not None:
+                    device = device_states.get(entity_entry.device_id)
+                    if device is None:
+                        device = device_states[entity_entry.device_id] = (
+                            entity_health.DeviceStates(
+                                self._get_device_name(
+                                    self.devices_registry.async_get(
+                                        entity_entry.device_id
+                                    )
+                                )
+                            )
+                        )
+                    device.states[entity_id] = entity_state.state
+
+                # Entity is unavaliable if explicit STATE_UNAVAILABLE
+                if entity_state.state == STATE_UNAVAILABLE:
+                    unavailable_ids.append(entity_id)
+                    if entity_entry is not None and entity_entry.config_entry_id:
+                        entry_id = entity_entry.config_entry_id
+                        unavailable_by_entry[entry_id] = (
+                            unavailable_by_entry.get(entry_id, 0) + 1
+                        )
+
+            not_loaded = entity_health.not_loaded(
+                self._entries(), unavailable_by_entry
+            )
+            silent = entity_health.silent_devices(device_states)
+
             # If nothing to report, skip
-            if not unavailable_ids:
+            if not unavailable_ids and not not_loaded and not silent:
                 self._period_start = period_end
+                self._repeats.forget()
+                return
+
+            findings = (
+                frozenset(unavailable_ids)
+                | {f"not_loaded:{e['domain']}:{e['title']}" for e in not_loaded}
+                | {f"without_data:{device_id}" for device_id in silent}
+            )
+            if not self._repeats.due(findings):
+                # Kept: the next report covers the time since the last one.
+                _LOGGER.debug("EntitiesStatusChecker: no change since the last report")
                 return
 
             # Check if entities is part of some device
@@ -113,18 +168,23 @@ class EntitiesStatusChecker(ErrorWatcher):
                 "schema_version": 1,
                 "ts_start": period_start.isoformat(),
                 "ts_end": period_end.isoformat(),
-                "summary": (
-                    "Entities health: "
-                    f"{unavailable_counts['entities']} unavailable "
-                    f"({unavailable_counts['devices']} devices) "
-                    f"(interval {CHECK_ENTITIES_TIMEOUT} min)"
+                "summary": entity_health.summary(
+                    unavailable_counts["entities"],
+                    unavailable_counts["devices"],
+                    self._interval,
+                    len(not_loaded),
+                    len(silent),
                 ),
                 "details": {
-                    "check_timeout_minutes": CHECK_ENTITIES_TIMEOUT,
+                    "check_timeout_minutes": self._interval,
                     "counts": {
                         "unavailable_counts": unavailable_counts,
                     },
                     "unavailable_entities": unavailable_entities,
+                    # Integrations not running, and devices that never
+                    # delivered data (entity_health.py).
+                    "integrations_not_loaded": not_loaded,
+                    "devices_without_data": silent,
                     "preview": {
                         "unavailable_entities": self._preview_devices(
                             unavailable_entities
@@ -142,6 +202,19 @@ class EntitiesStatusChecker(ErrorWatcher):
                 unavailable_counts["devices"],
             )
             await self._send_report(issue)
+
+    def _entries(self) -> list[entity_health.EntryInfo]:
+        return [
+            entity_health.EntryInfo(
+                entry_id=entry.entry_id,
+                domain=entry.domain,
+                title=entry.title,
+                state=entry.state.value,
+                reason=entry.reason,
+                disabled=entry.disabled_by is not None,
+            )
+            for entry in self.hass.config_entries.async_entries()
+        ]
 
     def _get_all_entity_ids(self) -> set[str]:
 
@@ -201,7 +274,7 @@ class EntitiesStatusChecker(ErrorWatcher):
         pure_entities: list[str] = data.get("pure_entities", []) or []
 
         number_entities_in_devices = sum(
-            len((v.get("entities") or [])) for v in devices.values()
+            len(v.get("entities") or []) for v in devices.values()
         )
 
         return {

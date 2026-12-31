@@ -1,22 +1,24 @@
-import asyncio
+"""The site's link to the Robonomics chain: one client, one publishing queue.
+
+The client comes from robonomics-interface. It connects on first use, keeps
+one connection with the parsed runtime metadata, checks that the node is
+Robonomics on Polkadot, and reconnects on its own. What happens to a record
+that cannot be published right now is `publisher.DatalogPublisher`'s business.
+"""
+
 import json
 import logging
-import time
-from collections import deque
 from collections.abc import Callable
 
-from homeassistant.core import HomeAssistant
-from robonomicsinterface import Account, Datalog
-from substrateinterface import Keypair, KeypairType
-from substrateinterface.exceptions import (
-    ExtrinsicFailedException,
-    SubstrateRequestException,
-)
-from tenacity import RetryError, Retrying, stop_after_attempt, wait_fixed
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
+from homeassistant.util.ssl import client_context
+from robonomicsinterface import Keypair, RobonomicsClient, generate_mnemonic
 
-from .const import NETWORK_WSS
-from .exceptions import RobonomicsError
+from .const import DATALOG_QUEUE_STORAGE_KEY, ROBONOMICS_ENDPOINTS, STAND_ROBONOMICS_ENDPOINT
 from .ipfs import IPFS
+from .publisher import DatalogPublisher, Pending
+from .utils.ha_storage import async_load_from_store, async_save_to_store
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,193 +29,96 @@ class Robonomics:
     def __init__(
         self,
         hass: HomeAssistant,
-        network: str,
         ipfs: IPFS,
         sender_seed: str,
         owner_address: str | None = None,
     ):
         self.hass: HomeAssistant = hass
         self.ipfs: IPFS = ipfs
-        self.sender_seed: str = sender_seed
-        self.wss_endpoints: list[str] = NETWORK_WSS[network]
-        self.current_wss: str = self.wss_endpoints[0]
-        self.sender_account: Account = Account(
-            self.sender_seed,
-            crypto_type=KeypairType.ED25519,
-            remote_ws=self.current_wss,
+
+        self.sender_keypair: Keypair = Keypair.from_secret(sender_seed)
+        self.sender_address: str = self.sender_keypair.address
+
+        if STAND_ROBONOMICS_ENDPOINT:
+            # A development chain: its own genesis, and a single node that
+            # never counts as healthy by its peers.
+            _LOGGER.warning(
+                "Publishing to the test chain at %s (RRS_STAND_ROBONOMICS_ENDPOINT)",
+                STAND_ROBONOMICS_ENDPOINT,
+            )
+            self.client = RobonomicsClient(
+                STAND_ROBONOMICS_ENDPOINT, genesis_hash=None, require_healthy=False
+            )
+        else:
+            # The library checks that every node is Robonomics on Polkadot.
+            self.client = RobonomicsClient(
+                ROBONOMICS_ENDPOINTS,
+                # Home Assistant's own TLS context, built when HA starts. Without
+                # it the WebSocket library builds a fresh one on every connection,
+                # reading the CA bundle from disk inside the event loop, which HA
+                # reports as "Detected blocking call".
+                ssl=client_context(),
+            )
+        self.publisher = DatalogPublisher(
+            self.client.datalog,
+            self.sender_keypair,
+            # Without an owner the site publishes on its own subscription.
+            owner_address or self.sender_address,
+            save=self._save_queue,
+            on_dropped=self._on_dropped,
+            schedule=self._schedule,
+            start_task=lambda coro: hass.async_create_background_task(
+                coro, "robonomics_report_service datalog"
+            ),
         )
-        self.sender_address: str = self.sender_account.get_address()
-
-        self._owner_address = owner_address
-
-        self._datalog_queue = deque()
-        self._worker_task: asyncio.Task | None = None
-        self._queue_lock = asyncio.Lock()
 
     @staticmethod
     def generate_seed() -> str:
         """Return mnemonic phrase as seed for account"""
-        seed = Keypair.generate_mnemonic()
-        return seed
+        return generate_mnemonic()
 
-    async def send_datalog(self, data_to_send: str | dict) -> None:
-        """Send datalog, async style"""
+    async def async_start(self) -> None:
+        """Pick up the reports that were waiting when Home Assistant stopped."""
+
+        saved = await async_load_from_store(self.hass, DATALOG_QUEUE_STORAGE_KEY)
+        self.publisher.restore(saved.get("pending", []))
+        self.publisher.kick()
+
+    async def async_close(self) -> None:
+        await self.publisher.close()
+        await self.client.close()
+
+    async def send_datalog(self, data_to_send: str | dict, report: bool = True) -> None:
+        """Queue a record for the datalog; it is published in the background.
+
+        `report` says the payload is a CID of files on Pinata: such a record is
+        retried when the network fails and unpinned when the chain refuses it.
+        A heartbeat is not a report.
+        """
+
         if isinstance(data_to_send, dict):
-            data_to_send = json.dumps(data_to_send)
-        await self._handle_datalog_request(data_to_send)
+            data_to_send = json.dumps(data_to_send, separators=(",", ":"))
+        await self.publisher.publish(data_to_send, report)
 
-    @staticmethod
-    def _retry_decorator(func: Callable):
-        def wrapper(self, *args, **kwargs):
-            last_exc: Exception | None = None
-            attempts = len(self.wss_endpoints)
+    def _schedule(self, delay: float, action: Callable[[], None]) -> Callable[[], None]:
+        # Marked as a callback so Home Assistant runs it in the event loop,
+        # not in its executor.
+        return async_call_later(self.hass, delay, callback(lambda _now: action()))
 
-            try:
-                for attempt in Retrying(
-                    wait=wait_fixed(2),
-                    stop=stop_after_attempt(attempts),
-                    reraise=False,
-                ):
-                    with attempt:
-                        try:
-                            return func(self, *args, **kwargs)
-
-                        except TimeoutError as e:
-                            last_exc = e
-                            self.change_current_wss()
-                            raise
-
-                        except SubstrateRequestException as e:
-                            last_exc = e
-                            code = self._substrate_code(e)
-
-                            if code == 1014:
-                                time.sleep(8)
-                                self.change_current_wss()
-                                raise
-
-                            self.change_current_wss()
-                            raise
-
-                        except ExtrinsicFailedException as e:
-                            last_exc = e
-                            break
-
-                        except Exception as e:
-                            last_exc = e
-                            self.change_current_wss()
-                            raise
-            except RetryError as e:
-                if e.last_attempt is not None and e.last_attempt.failed:
-                    exc = e.last_attempt.exception()
-                    if isinstance(exc, Exception):
-                        last_exc = exc
-                if last_exc is None:
-                    last_exc = e
-
-            if last_exc is None:
-                raise RobonomicsError("Failed to send datalog")
-
-            code = self._substrate_code(last_exc)
-            reason = self._exc_short(last_exc)
-
-            msg = f"Failed to send datalog ({reason})"
-            if code:
-                msg = f"Failed to send datalog (code={code}, {reason})"
-
-            raise RobonomicsError(msg) from last_exc
-
-        return wrapper
-
-    async def _handle_datalog_request(self, data_to_send: str) -> None:
-        self._datalog_queue.append(data_to_send)
-        async with self._queue_lock:
-            if self._worker_task is None or self._worker_task.done():
-                self._worker_task = self.hass.async_create_task(
-                    self._datalog_worker()
-                )
-
-    async def _datalog_worker(self) -> None:
-        try:
-            while self._datalog_queue:
-                data_to_send = self._datalog_queue.popleft()
-
-                try:
-                    await asyncio.to_thread(self._send_datalog, data_to_send)
-                except RobonomicsError as e:
-                    _LOGGER.warning(
-                        "Datalog send failed "
-                        "(will drop payload from queue): %s",
-                        e,
-                    )
-                    try:
-                        result = await self.ipfs.unpin_files_from_pinata(
-                            data_to_send
-                        )
-                    except Exception:
-                        result = None
-
-                    if result and result.failed:
-                        _LOGGER.warning(
-                            "Pinata cleanup incomplete after datalog "
-                            "failure (removed=%s/%s, failed=%s)",
-                            result.succeeded,
-                            result.attempted,
-                            result.failed,
-                        )
-
-        finally:
-            # In case the worker reached the end of the queue,
-            # but did not have time to set worker_task = None,
-            # and at the same time a new request for the datalog appeared.
-            async with self._queue_lock:
-                self._worker_task = None
-                if self._datalog_queue:
-                    self._worker_task = self.hass.async_create_task(
-                        self._datalog_worker()
-                    )
-
-    @_retry_decorator
-    def _send_datalog(self, data_to_send: str) -> bool:
-        # If no owner address is provided, use RWS of sender
-        datalog = Datalog(
-            self.sender_account,
-            rws_sub_owner=self._owner_address or self.sender_address,
+    async def _save_queue(self, pending: list[dict]) -> None:
+        await async_save_to_store(
+            self.hass, DATALOG_QUEUE_STORAGE_KEY, {"pending": pending}
         )
 
-        datalog.record(data_to_send)
-
-        return True
-
-    def change_current_wss(self) -> None:
-        """Set next current wss"""
-
-        current_index = self.wss_endpoints.index(self.current_wss)
-        if current_index == (len(self.wss_endpoints) - 1):
-            next_index = 0
-        else:
-            next_index = current_index + 1
-        self.current_wss = self.wss_endpoints[next_index]
-        _LOGGER.debug("New Robonomics ws is %s", self.current_wss)
-        self.sender_account: Account = Account(
-            seed=self.sender_seed,
-            crypto_type=KeypairType.ED25519,
-            remote_ws=self.current_wss,
-        )
-
-    @staticmethod
-    def _exc_short(e: BaseException) -> str:
-        name = e.__class__.__name__
-        msg = str(e).strip()
-        return f"{name}: {msg}" if msg else name
-
-    @staticmethod
-    def _substrate_code(e: BaseException) -> str | None:
-        if (
-            isinstance(e, SubstrateRequestException)
-            and e.args
-            and isinstance(e.args[0], dict)
-        ):
-            code = e.args[0].get("code")
-            return str(code) if code is not None else None
-        return None
+    async def _on_dropped(self, item: Pending, reason: str) -> None:
+        if not item.report:
+            return
+        result = await self.ipfs.unpin_files_from_pinata(item.payload)
+        if result and result.failed:
+            _LOGGER.warning(
+                "Pinata cleanup incomplete after a dropped report "
+                "(removed=%s/%s, failed=%s)",
+                result.succeeded,
+                result.attempted,
+                result.failed,
+            )

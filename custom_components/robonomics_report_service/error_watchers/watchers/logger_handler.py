@@ -1,8 +1,8 @@
 import asyncio
 import hashlib
-import json
 import logging
 import os
+import time
 from datetime import timedelta
 from typing import Any
 
@@ -13,12 +13,13 @@ from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.event import async_track_time_interval
 
 from ...const import (
-    CHECK_LOGS_TIMEOUT,
     DOMAIN,
     LOGS_BACKUP_PATH,
     LOGS_PATH,
     REPORT_FILE_MAX_BYTES,
 )
+from ...log_buffer import WRITE_INTERVAL_SECONDS, LogBuffer, message_key
+from ...repeats import Repeats
 from .error_watcher import ErrorWatcher
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,8 +28,11 @@ _LOGGER = logging.getLogger(__name__)
 class LoggerHandler(ErrorWatcher):
     """Watcher that react to all warning/errors in logs"""
 
-    def __init__(self, hass: HomeAssistant):
+    def __init__(self, hass: HomeAssistant, interval_minutes: int):
         super().__init__(hass)
+        self._interval = interval_minutes
+        # Sent when a signature is new, else once a day (repeats.py).
+        self._repeats = Repeats(interval_minutes)
 
         self._event_listener = None
 
@@ -41,6 +45,10 @@ class LoggerHandler(ErrorWatcher):
         self._acc_lock = asyncio.Lock()
         self._log_lock = asyncio.Lock()
 
+        # Raw lines for the log file, written once a minute
+        self._log_buffer = LogBuffer()
+        self._write_timer_listener = None
+
         # Main log path and path for log rotation
         self._log_path = self.hass.config.path(LOGS_PATH)
         self._backup_log_path = self.hass.config.path(LOGS_BACKUP_PATH)
@@ -50,7 +58,7 @@ class LoggerHandler(ErrorWatcher):
 
     @callback
     def setup(self):
-        _LOGGER.debug("LoggerHandler initialized")
+        _LOGGER.debug("LoggerHandler initialized, reports every %d min", self._interval)
         # Preppere directory for logs
         self.hass.async_create_task(self._async_prepare_log_dir())
 
@@ -61,7 +69,11 @@ class LoggerHandler(ErrorWatcher):
 
         # Create timer to flush accumulated log records to send_report service
         self._flush_timer_listener = async_track_time_interval(
-            self.hass, self._flush, timedelta(minutes=CHECK_LOGS_TIMEOUT)
+            self.hass, self._flush, timedelta(minutes=self._interval)
+        )
+
+        self._write_timer_listener = async_track_time_interval(
+            self.hass, self._write_buffered, timedelta(seconds=WRITE_INTERVAL_SECONDS)
         )
 
     @callback
@@ -73,6 +85,12 @@ class LoggerHandler(ErrorWatcher):
         if self._flush_timer_listener is not None:
             self._flush_timer_listener()
             self._flush_timer_listener = None
+
+        if self._write_timer_listener is not None:
+            self._write_timer_listener()
+            self._write_timer_listener = None
+        # What is still in memory, repeats included, goes to the file now.
+        self.hass.async_create_task(self._write_buffered(everything=True))
 
         _LOGGER.debug("LoggerHandler removed")
 
@@ -115,9 +133,8 @@ class LoggerHandler(ErrorWatcher):
 
         # Create unique signature of log for deduplication
         # based on name, level and message
-        signature_src = f"{name or ''}|{level or ''}|{message or ''}"
         signature = hashlib.sha256(
-            signature_src.encode("utf-8", "ignore")
+            message_key(log).encode("utf-8", "ignore")
         ).hexdigest()[:16]
 
         event_ts = log.get("timestamp")
@@ -166,15 +183,25 @@ class LoggerHandler(ErrorWatcher):
         if exception:
             payload["exception"] = exception
 
-        line = json.dumps(payload, ensure_ascii=False) + "\n"
+        # Written once a minute, repeats folded (log_buffer.py).
+        self._log_buffer.add(payload, time.monotonic())
 
+    async def _write_buffered(self, _=None, everything: bool = False) -> None:
+        lines = self._log_buffer.drain(time.monotonic(), everything)
+        if not lines:
+            return
         async with self._log_lock:
-            await self.hass.async_add_executor_job(
-                self._append_log_with_rotation, line
-            )
+            await self.hass.async_add_executor_job(self._append_lines, lines)
+
+    def _append_lines(self, lines: list[str]) -> None:
+        for line in lines:
+            self._append_log_with_rotation(line)
 
     async def _flush(self, _=None) -> None:
         """Send one accumulated report per time window"""
+
+        # The report carries the log file: what is buffered goes there first.
+        await self._write_buffered()
         async with self._acc_lock:
             # If there were no logs, restart the timer
             if not self._accumulated_records:
@@ -182,6 +209,14 @@ class LoggerHandler(ErrorWatcher):
                 _LOGGER.debug(
                     "LoggerHandler did not found any significant logs"
                 )
+                return
+
+            covered = self._repeats.due(
+                frozenset(self._accumulated_records), new_only=True
+            )
+            if not covered:
+                # Kept: the next report covers the time since the last one.
+                _LOGGER.debug("LoggerHandler: nothing new since the last report")
                 return
 
             period_end = dt_util.utcnow()
@@ -215,10 +250,10 @@ class LoggerHandler(ErrorWatcher):
                 "summary": (
                     f"System log: {unique_number} unique issues, "
                     f"{total_number} occurrences "
-                    f"(last {CHECK_LOGS_TIMEOUT} min)"
+                    f"(last {covered * self._interval} min)"
                 ),
                 "details": {
-                    "logs_timeout_minutes": CHECK_LOGS_TIMEOUT,
+                    "logs_timeout_minutes": self._interval,
                     "total_events": total_number,
                     "unique_events": unique_number,
                     "by_level_events": by_level_events,

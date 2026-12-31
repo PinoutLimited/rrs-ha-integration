@@ -2,13 +2,20 @@
   "domain": "robonomics_report_service",
   "name": "Robonomics Report Service",
   "config_flow": true,
-  "codeowners": ["@pinoutcloud"],
-  "version": "1.0.0",
-  "dependencies": ["system_log", "recorder"],
+  "codeowners": [
+    "@pinoutcloud"
+  ],
+  "version": "2.0.0",
+  "dependencies": [
+    "system_log",
+    "recorder"
+  ],
+  "after_dependencies": [
+    "hassio"
+  ],
   "requirements": [
-    "robonomics-interface==2.0.0",
-    "pinatapy-vourhey==0.1.9",
-    "tenacity==8.5.0"
+    "robonomics-interface==3.0.0",
+    "pinatapy-vourhey==0.1.9"
   ],
   "documentation": "https://wiki.robonomics.network/",
   "issue_tracker": "https://github.com/PinoutLimited/rrs-ha-integration/issues",
